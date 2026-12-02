@@ -202,6 +202,8 @@ size_t VCFMutationIterator::countMutations() const {
     return mutations;
 }
 
+bool VCFMutationIterator::countsMissingAsVariants() const { return false; }
+
 size_t VCFMutationIterator::totalFileVariants() const { return m_vcf->numVariants(); }
 
 std::vector<std::string> VCFMutationIterator::getIndividualIds() { return m_vcf->getIndividualLabels(); }
@@ -345,6 +347,8 @@ size_t IGDMutationIterator::countMutations() const {
     }
     return mutations;
 }
+
+bool IGDMutationIterator::countsMissingAsVariants() const { return true; }
 
 size_t IGDMutationIterator::totalFileVariants() const { return m_igd->numVariants(); }
 
@@ -545,6 +549,8 @@ size_t BGENMutationIterator::countMutations() const {
     }
     return mutations;
 }
+
+bool BGENMutationIterator::countsMissingAsVariants() const { return false; }
 
 size_t BGENMutationIterator::totalFileVariants() const { return bgen_partition_nvariants(m_partition); }
 

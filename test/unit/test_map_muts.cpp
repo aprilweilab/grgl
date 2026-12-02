@@ -38,6 +38,10 @@ public:
         return m_alreadyLoaded.size();
     }
 
+    bool countsMissingAsVariants() const override {
+        return true;
+    }
+
     size_t totalFileVariants() const override {
         return 0; // Unused
     }

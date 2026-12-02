@@ -65,6 +65,14 @@ struct MutationAndSamples {
  * file. The difference between "mutation" and "variant" here is that the former only has one
  * alternate allele, and the latter can have many -- mutation is like a normalization.
  *
+ * Guarantees:
+ * 1. A MutationIterator that is restricted in its range (either via position or variant count) will
+ *    always include all variants for the last site in the range. I.e., a MutationIterator will always
+ *    return all variants for a site, if it returns ANY variants fora  site.
+ * 2. If missing data is emitted, it will always be emitted BEFORE any variants that correspond to the
+ *    missing data. Correlary: the data that corresponds to missing data will always be buffered at the
+ *    same time.
+ *
  * @param[in] binaryMutations If true, all alternate alleles will be combined into a single mutation
  *      with allele value Mutation::ALLELE_1.
  * @param[in] emitMissingData If true, an "extra" Mutation will be emitted for each variant that has
@@ -91,6 +99,9 @@ public:
     virtual std::vector<std::string> getIndividualIds() = 0;
 
     virtual size_t countMutations() const = 0;
+    // For IGD, missingness is just another variant row. For VCF, missingness is impossible to count
+    // without processing every genotype entry.
+    virtual bool countsMissingAsVariants() const = 0;
     virtual size_t totalFileVariants() const = 0;
 
     bool inRange(size_t variantIndex, size_t position) const;
@@ -156,6 +167,7 @@ public:
 
     void getMetadata(size_t& ploidy, size_t& numIndividuals, bool& isPhased) override;
     size_t countMutations() const override;
+    bool countsMissingAsVariants() const override;
     size_t totalFileVariants() const override;
     std::vector<std::string> getIndividualIds() override;
 
@@ -183,6 +195,7 @@ public:
 
     void getMetadata(size_t& ploidy, size_t& numIndividuals, bool& isPhased) override;
     size_t countMutations() const override;
+    bool countsMissingAsVariants() const override;
     size_t totalFileVariants() const override;
     std::vector<std::string> getIndividualIds() override;
 
@@ -208,6 +221,7 @@ public:
 
     void getMetadata(size_t& ploidy, size_t& numIndividuals, bool& isPhased) override;
     size_t countMutations() const override;
+    bool countsMissingAsVariants() const override;
     size_t totalFileVariants() const override;
     std::vector<std::string> getIndividualIds() override;
 
