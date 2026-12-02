@@ -60,6 +60,8 @@ bool MutationIterator::inRange(size_t variantIndex, size_t position) const {
     return m_genomeRange.contains(position);
 }
 
+bool MutationIterator::nextIsSameSite() const { return !m_alreadyLoaded.empty(); }
+
 bool MutationIterator::next(MutationAndSamples& mutAndSamples, size_t& totalSamples) {
     totalSamples = m_totalSamples;
     if (!m_alreadyLoaded.empty()) {

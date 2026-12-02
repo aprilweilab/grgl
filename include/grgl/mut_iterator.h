@@ -104,6 +104,12 @@ public:
     virtual bool countsMissingAsVariants() const = 0;
     virtual size_t totalFileVariants() const = 0;
 
+    // Whether the next Mutation can be considered to be from the same "site" as the current Mutation
+    // (the last one returned from next()). For IGD, all variants sharing a position are the same site.
+    // For VCF, all variants in the same row are the same site. This has more to do with whether we can
+    // treat the sample-to-genotype mapping as independent between two mutations, or as dependent.
+    bool nextIsSameSite() const;
+
     bool inRange(size_t variantIndex, size_t position) const;
 
     /**
