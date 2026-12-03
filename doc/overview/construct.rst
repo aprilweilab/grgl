@@ -94,6 +94,21 @@ Extra Options
 
 Run ``grg construct -h`` and ``grg convert -h`` to see a full list of GRG construction options. We highlight a few here.
 
+Input format constraints
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+GRG accepts IGD and VCF(.gz) as input. Both of these formats are pretty general: they can represent variants in many different ways. The way the data is represented in the input file will impact the way it is represented in the GRG. For instance:
+
+* VCF files should generally have 1 row per site (e.g., after using ``bcftools norm`` to collapse multiple alleles into a single row). It is ok if this suggestion is not followed, but it will impact how missing data and REF alleles are represented.
+* IGD files should adhere to the "canonical IGD format": there should be no duplicate (REF, ALT) allele pairs, for all variants, including the missing data variant, the sets of samples (haploids) among these variants should be DISJOINT. That is, if haploid `i` has ALT allele A at position P then it should not have any other ALT allele at position P. The samples (haploids) not in any variant set are assumed to be the REF allele.
+
+GRG should faithfully represent your input data if you do not follow these rules. However, downstream analyses may produce non-sensical results. This is particularly true in two scenarios:
+1. Analyses that need to know which samples have the REF allele at a given site may produce incorrect results if you violate the rules above.
+2. Analyses that make use of missing data may produce incorrect results, e.g. if the missing data list is not disjoint with the alternate allele lists.
+
+Typically, before performing statistical genetics or population genetics calculations, the data is filtered/cleaned such that the above scenarios do not occur, even when GRG is not being used. These constraints are just something to be aware of.
+For example, you can use `grapp filter` to remove variants that violate some rules (e.g., multiple REF, ALT pairs), but if you import data with non-disjoint missingness sets it is difficult to correct that after constructing the GRG.
+
 Population Labels
 ~~~~~~~~~~~~~~~~~
 

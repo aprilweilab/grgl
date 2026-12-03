@@ -46,7 +46,7 @@ visitor functions like :py:meth:`pygrgl.get_topo_order()`. We could just use
 to calculate this, or use :py:meth:`pygrgl.matmul()` to compute it much more quickly, but
 the below illustrates more concepts about how the graph can be used.
 
-::
+.. code-block:: python
 
   import pygrgl
   import sys
@@ -104,7 +104,7 @@ libvbyte (which is built and included with the GRGL install above).
 
 Here is the example code, which computes the same thing as the Python example above:
 
-::
+.. code-block:: cpp
 
   #include <iostream>
   #include "grgl/grg.h"
