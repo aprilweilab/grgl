@@ -2,23 +2,31 @@
 #include <stdexcept>
 #include <random>
 
+#include "grgl/common.h"
 #include "grgl/grg.h"
 #include "fast_build.h"
+#include "grgl/grgnode.h"
 #include "grgl/mut_iterator.h"
+#include "grgl/mutation.h"
+#include "grgl/serialize.h"
 #include "testing_utilities.h"
 
 using namespace grgl;
 
-inline std::string randomVcfLine(size_t position, size_t numIndivs) {
-    static std::random_device randDevice;
-    static std::mt19937 generator(randDevice());
+inline std::string randomVcfLine(size_t position, size_t numIndivs, size_t missingWeight = 0) {
+    //static std::random_device randDevice;
+    static std::mt19937 generator(42);
 
-    std::uniform_int_distribution<size_t> fnSampler(0, 3);
+    std::uniform_int_distribution<size_t> fnSampler(0, 3 + missingWeight);
     std::stringstream ss;
     ss << "1\t" << position << "\tV1\tA\tC\t.\tPASS\t.\tGT";
     for (size_t i = 0; i < numIndivs; i++) {
         size_t allele = fnSampler(generator);
-        ss << "\t" << (allele & 0x1U) << "|" << ((allele & 0x2U) >> 1U);
+        if (allele >= 4) {
+            ss << "\t.|.";
+        } else {
+            ss << "\t" << (allele & 0x1U) << "|" << ((allele & 0x2U) >> 1U);
+        }
     }
     ss << "\n";
     return ss.str();
@@ -71,3 +79,75 @@ TEST(Construct, WithPopIds) {
 
 	remove_file(filename);
 }
+
+TEST(Construct, MissingData) {
+    std::string vcfHeaderString =
+        "##fileformat=VCFv4.2\n"
+        "##source=TEST\n"
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tX1\tX2\tX3\tA1\tA2\tB4\tZ1\tZ2\tZ3\tZ4\n"
+    ;
+    const size_t numIndividuals = 10;
+    std::stringstream vcfFileSS;
+    vcfFileSS << vcfHeaderString;
+    vcfFileSS << randomVcfLine(1, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(1, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(2, numIndividuals, 10);
+    auto filename = writeTempFile(vcfFileSS.str(), ".vcf");
+    FloatRange range;
+    const auto itFlags = MIT_FLAG_EMIT_MISSING_DATA|MIT_FLAG_FORCE;
+
+    // Test 1: We have missing data for multiple rows (mutations) -- NOT SUPPORTED!
+    EXPECT_THROW(fastGRGFromSamples("test_miss_1", filename, range, GBF_EMPTY, itFlags, 2, 0.0, {}),
+        ApiMisuseFailure);
+
+
+    // Test 2: Valid file with lots of missingness, 2 trees
+    vcfFileSS.str("");
+    vcfFileSS.clear();
+    vcfFileSS << vcfHeaderString;
+    vcfFileSS << randomVcfLine(1, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(2, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(3, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(4, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(5, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(6, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(7, numIndividuals, 10);
+    vcfFileSS << randomVcfLine(8, numIndividuals, 10);
+    filename = writeTempFile(vcfFileSS.str(), ".vcf");
+
+    // Force 2 trees; ensure that all variants show up
+    auto grg = fastGRGFromSamples("test_miss_1", filename, range, GBF_EMPTY, itFlags, 2, 0.0, {});
+    ASSERT_EQ(grg->numMutations(), 8);
+    // All nodes should have some missing data! (we use a fixed random seed for determinism, the ratio
+    // of missingness probability is high enough to ensure this)
+    NodeIDSet missNodes;
+    for (auto triple : grg->getMutationsToNodeOrdered<GRG::MutNodeMiss>()) {
+        const auto missingnessNode = std::get<2>(triple);
+        ASSERT_NE(missingnessNode, INVALID_NODE_ID);
+        missNodes.emplace(missingnessNode);
+    }
+    ASSERT_EQ(missNodes.size(), 8); // No duplicate missingness nodes
+
+    // Test 3: Same VCF file, but build a bunch of GRGs, one for each position, and then merge.
+    std::list<std::string> grgFiles;
+    for (size_t i = 1; i <= 8; i++) {
+        std::stringstream ssFn;
+        range = {(double)i, (double)i+1};
+        const auto grg = fastGRGFromSamples("tmp_miss_part", filename, range, GBF_EMPTY, itFlags, 0, 0.0, {});
+        ssFn << "test_miss_part_" << i << ".grg";
+        saveGRG(grg, ssFn.str(), true);
+        grgFiles.emplace_back(ssFn.str());
+    }
+    MutableGRGPtr mergedGRG = loadMutableGRG(grgFiles.front());
+    grgFiles.pop_front();
+    mergedGRG->merge(grgFiles);
+    ASSERT_EQ(mergedGRG->numMutations(), 8);
+    for (auto triple : mergedGRG->getMutationsToNodeOrdered<GRG::MutNodeMiss>()) {
+        const auto missingnessNode = std::get<2>(triple);
+        ASSERT_NE(missingnessNode, INVALID_NODE_ID);
+    }
+
+	remove_file(filename);
+}
+

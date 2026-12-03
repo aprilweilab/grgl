@@ -60,6 +60,8 @@ bool MutationIterator::inRange(size_t variantIndex, size_t position) const {
     return m_genomeRange.contains(position);
 }
 
+bool MutationIterator::nextIsSameSite() const { return !m_alreadyLoaded.empty(); }
+
 bool MutationIterator::next(MutationAndSamples& mutAndSamples, size_t& totalSamples) {
     totalSamples = m_totalSamples;
     if (!m_alreadyLoaded.empty()) {
@@ -201,6 +203,8 @@ size_t VCFMutationIterator::countMutations() const {
     m_vcf->setFilePosition(originalPosition);
     return mutations;
 }
+
+bool VCFMutationIterator::countsMissingAsVariants() const { return false; }
 
 size_t VCFMutationIterator::totalFileVariants() const { return m_vcf->numVariants(); }
 
@@ -345,6 +349,8 @@ size_t IGDMutationIterator::countMutations() const {
     }
     return mutations;
 }
+
+bool IGDMutationIterator::countsMissingAsVariants() const { return true; }
 
 size_t IGDMutationIterator::totalFileVariants() const { return m_igd->numVariants(); }
 
@@ -545,6 +551,8 @@ size_t BGENMutationIterator::countMutations() const {
     }
     return mutations;
 }
+
+bool BGENMutationIterator::countsMissingAsVariants() const { return false; }
 
 size_t BGENMutationIterator::totalFileVariants() const { return bgen_partition_nvariants(m_partition); }
 

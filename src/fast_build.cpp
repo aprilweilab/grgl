@@ -270,14 +270,23 @@ std::vector<size_t> hapsToMutIndices(const HapIdxList& hapList, const std::vecto
 
 // Just a context object to simplify passing this information around.
 struct HapWindowContext {
+    size_t mutationCount() const { return allMutations.size() + directMap.size(); }
+
     // All mutations within the region spanned by the hap segments.
     std::vector<Mutation> allMutations;
+    bool hasMissingData{false};
     // The mutations that are filtered out specifically to be directly mapped (low frequency).
     std::vector<MutationAndSamples> directMap;
     // The information for each of the hap segments (windows). There must be at least one.
     std::vector<HaplotypeWindow> windowInfo;
     // The actual haplotypes as bit vectors, this only contains _unique_ haplotypes.
     std::vector<HapIdxList> sampleHapVects;
+};
+
+enum StopAfterType {
+    STOP_AFTER_HAPSEG_SUM = 0,         // When the sum of unique haplotype segments reaches T
+    STOP_AFTER_MUT_COUNT = 1,          // When the mutation count (including missing data) reaches T
+    STOP_AFTER_MUT_COUNT_NON_MISS = 2, // When the mutation count (WITHOUT missing data) reaches T
 };
 
 /**
@@ -290,7 +299,7 @@ bool getHapSegments(MutationIterator& mutIterator,
                     const size_t numSamples,
                     const double dropBelowThreshold,
                     const size_t stopAfter,
-                    const bool stopAfterIsMutCount,
+                    const StopAfterType stopAfterType,
                     HapWindowContext& hapContext) {
     release_assert(stopAfter > 0);
     size_t windex = 0;
@@ -321,17 +330,13 @@ bool getHapSegments(MutationIterator& mutIterator,
 
     bool hasMoreMuts = false;
     while (!done && (hasMoreMuts = mutIterator.next(mutAndSamples, _ignore))) {
-        // Stopping when we reach a certain mutation threshold.
-        if (stopAfterIsMutCount) {
-            soFar += 1;
-            if (stopAfter == soFar) {
-                done = true;
-            }
-        }
-
+        const bool isMissingDataVariant = mutAndSamples.mutation.isMissing();
         const size_t position = mutAndSamples.mutation.getPosition();
-        if (mutAndSamples.mutation.isMissing()) {
+        if (isMissingDataVariant) {
             lastPositionWithMissing = position;
+            if (!hapContext.hasMissingData) {
+                hapContext.hasMissingData = true;
+            }
         }
 
         // We will only direct map mutations if there is no missing data at the site. Otherwise, tracking
@@ -355,13 +360,28 @@ bool getHapSegments(MutationIterator& mutIterator,
             windex = 0;
             windows++;
 
+            // TODO: investigate whether this would be better to stop even with a partially full
+            //       hapseg instead of only checking this on a full hapseg.
             // Stopping when we reach a certain unique haplotype sum.
-            if (!stopAfterIsMutCount) {
+            if (stopAfterType == STOP_AFTER_HAPSEG_SUM) {
                 soFar += hapContext.windowInfo.back().orderedHaps.size();
-                if (soFar >= stopAfter) {
-                    done = true;
-                }
             }
+        }
+
+        // Stopping when we reach a certain mutation threshold.
+        if (stopAfterType == STOP_AFTER_MUT_COUNT) {
+            soFar++;
+        } else if (stopAfterType == STOP_AFTER_MUT_COUNT_NON_MISS && !isMissingDataVariant) {
+            soFar++;
+        }
+
+        // NOTE: "SameSite" here doesn't exactly mean the position is identical, for VCF. For VCF, you can have
+        //       two rows that have the same position, but the "missingness" affects each row independently, and
+        //       it is really this "independence" that determines whether we consider them the same site.
+        // We can only stop after we have flushed all variants at the current site, if there is
+        // missing data (since we associate the variant with its missing data node).
+        if ((soFar >= stopAfter) && !mutIterator.nextIsSameSite()) {
+            done = true;
         }
     }
     if (windex > 0) {
@@ -710,8 +730,11 @@ MutableGRGPtr buildTree(HapWindowContext& context,
             const Mutation& mut = context.allMutations.at(mutIdx);
             const auto pos = mut.getPosition();
             if (mut.isMissing()) {
-                // Any missing Mutation must be the _first_ Mutation at the given bp position.
-                release_assert(currentPosition != pos);
+                // This happens if either: (1) there is a bug in MutationIterator (unlikely), or (2) the input
+                // contains multiple missing data rows, either IGD or VCF.
+                api_exc_check(currentPosition != pos,
+                              "ERROR: Input file contains multiple missing data rows for position "
+                                  << pos << "; use 'bcftools norm' to collapse VCF rows for VCF files.");
                 currentMissing = {pos, mutNode};
                 DEBUG_PRINT("Adding missingness node " << mut.getPosition() << " to ");
             } else {
@@ -790,6 +813,98 @@ std::string getTreeGRGName(const std::string& totalOutputName, size_t treeNumber
     ssOut << totalOutputName << ".tree_" << treeNumber;
     return ssOut.str();
 }
+
+/**
+ * Collects data for the next tree, and computes how big each tree should be according to
+ * a requested number of trees or (automatically) by the amount of diversity in the region.
+ *
+ * Just an abstraction that makes the main tree-building loop less cluttered/complex.
+ *
+ * The typical scenario is that treeCount is not specified (0), and we detect how many trees to use
+ * based on the haplotype diversity of the region(s).
+ */
+class TreeDataCollector {
+public:
+    TreeDataCollector(MutationIterator& mutIterator,
+                      const size_t treeCount,
+                      const size_t hapLength,
+                      double noTreeBelowThreshold,
+                      const GrgBuildFlags buildFlags)
+        : m_iterator(mutIterator),
+          m_hapLength(hapLength),
+          m_noTreeBelowThreshold(noTreeBelowThreshold),
+          m_treeCount(treeCount),
+          m_autoTreeCount(treeCount == 0) {
+        // Get the metadata from the mutation iterator and compute all our constants.
+        size_t numIndividuals = 0;
+        m_iterator.getMetadata(m_ploidy, numIndividuals, m_isPhased);
+        m_numSamples = numIndividuals * m_ploidy;
+        m_totalMuts = m_iterator.countMutations();
+
+        const double hapSumMultiplier =
+            hasBSFlag(buildFlags, GBF_TREES_FASTER1) ? 0.75 : (hasBSFlag(buildFlags, GBF_TREES_FASTER2) ? 0.5 : 1.0);
+        m_targetHapSegSum = static_cast<size_t>(getOptimalHapSegSum(m_numSamples, hapSumMultiplier));
+    }
+
+    bool getDataForNextTree(HapWindowContext& context) {
+        if (m_totalMuts == 0) {
+            return false;
+        }
+        bool hasMoreMuts = false;
+        StopAfterType stopAfterType = STOP_AFTER_HAPSEG_SUM;
+        size_t stopAfter = 0;
+        // Automatic tree determination == use the total number of unique haplotypes.
+        if (m_autoTreeCount) {
+            release_assert(m_targetHapSegSum > 0);
+            stopAfter = m_targetHapSegSum;
+            stopAfterType = STOP_AFTER_HAPSEG_SUM;
+        } else {
+            release_assert(m_treeCount > 0);
+            if (m_treesSoFar == (m_treeCount - 1)) {
+                stopAfter = std::numeric_limits<size_t>::max();
+            } else {
+                stopAfter = ((m_totalMuts + (m_treeCount - 1)) / m_treeCount);
+            }
+            stopAfterType =
+                (m_iterator.countsMissingAsVariants() ? STOP_AFTER_MUT_COUNT : STOP_AFTER_MUT_COUNT_NON_MISS);
+        }
+        // stopAfter is in terms of NON-MISSINGNESS VARIANTS.
+        hasMoreMuts = getHapSegments(
+            m_iterator, m_hapLength, m_numSamples, m_noTreeBelowThreshold, stopAfter, stopAfterType, context);
+        m_mutsSoFar += context.mutationCount();
+        // If we have missing data and cannot easily count the missingness (e.g., VCF), then we cannot
+        // verify that our number of variants matches our observed count.
+        release_assert((context.hasMissingData && !m_iterator.countsMissingAsVariants()) || m_mutsSoFar <= m_totalMuts);
+
+        m_treesSoFar++;
+        return hasMoreMuts;
+    }
+
+    // NOTE: This will be innaccurate in the presence of VCF + missing data.
+    size_t approxRemainingTrees() const { return roundUpToMultiple<size_t>(m_totalMuts, m_mutsSoFar) / m_mutsSoFar; }
+
+    size_t numSamples() const { return m_numSamples; }
+
+    size_t ploidy() const { return m_ploidy; }
+
+    bool isPhased() const { return m_isPhased; }
+
+    size_t targetHapSegSum() const { return m_autoTreeCount ? m_targetHapSegSum : 0; }
+
+protected:
+    MutationIterator& m_iterator;
+    const size_t m_hapLength;
+    const double m_noTreeBelowThreshold;
+    const size_t m_treeCount;
+    const bool m_autoTreeCount;
+    size_t m_numSamples{};
+    size_t m_ploidy{};
+    bool m_isPhased{};
+    size_t m_targetHapSegSum{};
+    size_t m_totalMuts{};
+    size_t m_treesSoFar{};
+    size_t m_mutsSoFar{};
+};
 
 /**
  * Create a GRG from a tabular data file (IGD, BGEN, VCF, ...).
@@ -872,92 +987,44 @@ MutableGRGPtr fastGRGFromSamples(const std::string& filePrefix,
     // We could build a GRG for HF and LF separately and then merge them.
     // We could filter out LF mutations and just use MapMutations to add them (though we will likely lose all
     // kinds of hierarchy doing this). The LF mutations create more unique haplotypes, but can be useful.
-    size_t numIndividuals = 0;
-    bool isPhased = false;
-    size_t ploidy = 0;
-    mutIterator->getMetadata(ploidy, numIndividuals, isPhased);
-    const size_t numSamples = numIndividuals * ploidy;
-    const size_t totalMuts = mutIterator->countMutations();
-    size_t remainingMuts = totalMuts;
 
-    const double hapSumMultiplier =
-        hasBSFlag(buildFlags, GBF_TREES_FASTER1) ? 0.75 : (hasBSFlag(buildFlags, GBF_TREES_FASTER2) ? 0.5 : 1.0);
-    const size_t targetHapSegSum = static_cast<size_t>(getOptimalHapSegSum(numSamples, hapSumMultiplier));
+    TreeDataCollector treeData(*mutIterator, treeCount, hapLength, noTreeBelowThreshold, buildFlags);
 
-    bool hasMoreMuts = true;
     std::list<std::string> treeFiles;
-    size_t treeNum = 0;
-    // Read in the haplotypes for the first tree, and then estimate the number of trees by looking at
-    // the span (in number of variants) that the first tree covered vs. the total range we need all trees
-    // to cover.
-    if (treeCount == 0 && remainingMuts > 0) {
+    bool hasMoreData = true;
+    while (hasMoreData) {
         HapWindowContext hapContext;
-        auto readStartTime = std::chrono::high_resolution_clock::now();
-        hasMoreMuts = getHapSegments(*mutIterator,
-                                     hapLength,
-                                     numSamples,
-                                     noTreeBelowThreshold,
-                                     /*stopAfter=*/targetHapSegSum,
-                                     /*stopAfterIsMutCount=*/false,
-                                     hapContext);
-        FAST_GRG_OUTPUT("Windows: " << hapContext.windowInfo.size() << "\n");
-        FAST_GRG_OUTPUT("Unique hap segments: " << countUniqueHaps(hapContext) << " (target=" << targetHapSegSum
-                                                << ")");
-        FAST_GRG_OUTPUT("Read input data in " << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                     std::chrono::high_resolution_clock::now() - readStartTime)
-                                                     .count()
-                                              << " ms\n");
-        DUMP_HAP_SEG(hapContext);
+        const auto readStartTime = std::chrono::high_resolution_clock::now();
+        hasMoreData = treeData.getDataForNextTree(hapContext);
+        if (hapContext.mutationCount() > 0) {
+            FAST_GRG_OUTPUT("Windows: " << hapContext.windowInfo.size() << "\n");
+            FAST_GRG_OUTPUT("Unique hap segments: " << countUniqueHaps(hapContext)
+                                                    << " (target=" << treeData.targetHapSegSum() << ")");
+            FAST_GRG_OUTPUT("Read input data in " << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                         std::chrono::high_resolution_clock::now() - readStartTime)
+                                                         .count()
+                                                  << " ms\n");
+            DUMP_HAP_SEG(hapContext);
+            FAST_GRG_OUTPUT("Approximately " << treeData.approxRemainingTrees() << " trees remaining to be built\n");
 
-        const size_t handledSoFar = hapContext.allMutations.size() + hapContext.directMap.size();
-        release_assert(handledSoFar <= totalMuts);
-        // We've already processed the first tree, so subtract 1
-        const size_t treeCountApprox = (roundUpToMultiple<size_t>(totalMuts, handledSoFar) / handledSoFar);
-        FAST_GRG_OUTPUT("Auto-detected a total tree count of approximately " << treeCountApprox << "\n");
-
-        MutableGRGPtr tree = buildTree(hapContext, numSamples, ploidy, isPhased, buildFlags, rebuildProportion);
-        if (!hasBSFlag(buildFlags, GBF_NO_TREE_MAP)) {
-            directMap(tree, hapContext.directMap);
+            MutableGRGPtr tree = buildTree(hapContext,
+                                           treeData.numSamples(),
+                                           treeData.ploidy(),
+                                           treeData.isPhased(),
+                                           buildFlags,
+                                           rebuildProportion);
+            if (!hasBSFlag(buildFlags, GBF_NO_TREE_MAP)) {
+                directMap(tree, hapContext.directMap);
+            }
+            const std::string treeFilename = getTreeGRGName(filePrefix, treeFiles.size());
+            CANNOT_EXIST(treeFilename);
+            saveGRG(tree, treeFilename, /*allowSimplify=*/!hasBSFlag(buildFlags, GBF_NO_SIMPLIFY));
+            treeFiles.push_back(treeFilename);
+        } else {
+            release_assert(!hasMoreData);
         }
-        const std::string treeFilename = getTreeGRGName(filePrefix, 0);
-        CANNOT_EXIST(treeFilename);
-        saveGRG(tree, treeFilename, /*allowSimplify=*/!hasBSFlag(buildFlags, GBF_NO_SIMPLIFY));
-        treeFiles.push_back(treeFilename);
-
-        remainingMuts = totalMuts - handledSoFar;
-        treeNum++;
     }
-
-    const bool stopAfterIsMutCount = (treeCount > 0);
-    size_t stopAfter = stopAfterIsMutCount ? ((remainingMuts + (treeCount - 1)) / treeCount) : targetHapSegSum;
-    while (hasMoreMuts) {
-        HapWindowContext hapContext;
-        auto readStartTime = std::chrono::high_resolution_clock::now();
-        // If we are on the last tree, always consume any remaining mutations.
-        if (treeCount > 0 && treeNum == (treeCount - 1)) {
-            stopAfter = std::numeric_limits<size_t>::max();
-        }
-        hasMoreMuts = getHapSegments(
-            *mutIterator, hapLength, numSamples, noTreeBelowThreshold, stopAfter, stopAfterIsMutCount, hapContext);
-        FAST_GRG_OUTPUT("Windows: " << hapContext.windowInfo.size() << "\n");
-        FAST_GRG_OUTPUT("Unique hap segments: " << countUniqueHaps(hapContext) << " (target=" << targetHapSegSum
-                                                << ")");
-        FAST_GRG_OUTPUT("Read input data in " << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                     std::chrono::high_resolution_clock::now() - readStartTime)
-                                                     .count()
-                                              << " ms\n");
-        DUMP_HAP_SEG(hapContext);
-
-        MutableGRGPtr tree = buildTree(hapContext, numSamples, ploidy, isPhased, buildFlags, rebuildProportion);
-        if (!hasBSFlag(buildFlags, GBF_NO_TREE_MAP)) {
-            directMap(tree, hapContext.directMap);
-        }
-        const std::string treeFilename = getTreeGRGName(filePrefix, treeNum++);
-        CANNOT_EXIST(treeFilename);
-        saveGRG(tree, treeFilename, /*allowSimplify=*/!hasBSFlag(buildFlags, GBF_NO_SIMPLIFY));
-        treeFiles.push_back(treeFilename);
-    }
-    FAST_GRG_OUTPUT("Final tree count of " << treeNum << "\n");
+    FAST_GRG_OUTPUT("Final tree count of " << treeFiles.size() << "\n");
 
 #ifndef NDEBUG
     size_t _ignore_debug = 0;
@@ -976,7 +1043,7 @@ MutableGRGPtr fastGRGFromSamples(const std::string& filePrefix,
     const auto mergeStartTime = std::chrono::high_resolution_clock::now();
     MutableGRGPtr result;
     if (treeFiles.empty()) {
-        result = std::make_shared<MutableGRG>(numSamples, ploidy, isPhased);
+        result = std::make_shared<MutableGRG>(treeData.numSamples(), treeData.ploidy(), treeData.isPhased());
     } else {
         result = loadMutableGRG(treeFiles.front());
     }
