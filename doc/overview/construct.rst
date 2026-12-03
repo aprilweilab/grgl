@@ -107,7 +107,7 @@ GRG should faithfully represent your input data if you do not follow these rules
 2. Analyses that make use of missing data may produce incorrect results, e.g. if the missing data list is not disjoint with the alternate allele lists.
 
 Typically, before performing statistical genetics or population genetics calculations, the data is filtered/cleaned such that the above scenarios do not occur, even when GRG is not being used. These constraints are just something to be aware of.
-For example, you can use `grapp filter` to remove variants that violate some rules (e.g., multiple REF, ALT pairs), but if you import data with non-disjoint missingness sets it is difficult to correct that after constructing the GRG.
+For example, you can use ``grapp filter`` to remove variants that violate some rules (e.g., multiple REF, ALT pairs), but if you import data with non-disjoint missingness sets it is difficult to correct that after constructing the GRG.
 
 Population Labels
 ~~~~~~~~~~~~~~~~~

@@ -730,8 +730,11 @@ MutableGRGPtr buildTree(HapWindowContext& context,
             const Mutation& mut = context.allMutations.at(mutIdx);
             const auto pos = mut.getPosition();
             if (mut.isMissing()) {
-                // Any missing Mutation must be the _first_ Mutation at the given bp position.
-                release_assert(currentPosition != pos);
+                // This happens if either: (1) there is a bug in MutationIterator (unlikely), or (2) the input
+                // contains multiple missing data rows, either IGD or VCF.
+                api_exc_check(currentPosition != pos,
+                              "ERROR: Input file contains multiple missing data rows for position "
+                                  << pos << "; use 'bcftools norm' to collapse VCF rows for VCF files.");
                 currentMissing = {pos, mutNode};
                 DEBUG_PRINT("Adding missingness node " << mut.getPosition() << " to ");
             } else {
